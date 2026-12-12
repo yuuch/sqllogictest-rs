@@ -287,8 +287,18 @@ fn cells_equal(a: &str, b: &str, float_tol: f64, ignore_decimal_trailing_zeros: 
         }
         if float_tol > 0.0 {
             let diff = (fa - fb).abs();
-            // Do NOT excuse exact `diff == 0.0` when strings differ (e.g. `2.0` vs `2.00` NUMERIC scale mismatch)!
-            if diff > 0.0 {
+            // When strict (`!ignore_decimal_trailing_zeros`), do NOT excuse exact `diff == 0.0`
+            // when strings differ (e.g. `2.0` vs `2.00` NUMERIC scale mismatch).
+            // When `ignore_decimal_trailing_zeros` is enabled, two fractional/scientific numbers
+            // that agree beyond f64's 15-17 digits (e.g. 20-digit PG numeric_div vs 16-digit
+            // fixed-width Decimal) have `diff == 0.0` in f64 and should match within `float_tol`.
+            let has_frac_or_exp = a.contains('.')
+                || b.contains('.')
+                || a.contains('e')
+                || a.contains('E')
+                || b.contains('e')
+                || b.contains('E');
+            if diff > 0.0 || (ignore_decimal_trailing_zeros && has_frac_or_exp) {
                 let scale = 1.0_f64.max(fa.abs()).max(fb.abs());
                 if diff <= float_tol * scale {
                     return true;
@@ -1570,6 +1580,18 @@ mod tests {
         let t2 = vec![vec!["7".to_string()]];
         assert!(matches!(
             compare_result_sets("SELECT x FROM t;", None, &t1, &t2, 1e-6, true),
+            CompareOutcome::ContentMismatch { .. }
+        ));
+
+        // 20-digit PG numeric_div vs 16-digit Decimal(38,16) that round to the same f64
+        let p1 = vec![vec!["0.60465116279069767442".to_string()]];
+        let p2 = vec![vec!["0.6046511627906976".to_string()]];
+        assert!(matches!(
+            compare_result_sets("SELECT x FROM t;", None, &p1, &p2, 1e-6, true),
+            CompareOutcome::Match
+        ));
+        assert!(matches!(
+            compare_result_sets("SELECT x FROM t;", None, &p1, &p2, 1e-6, false),
             CompareOutcome::ContentMismatch { .. }
         ));
     }
