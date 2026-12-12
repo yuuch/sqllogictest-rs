@@ -1950,6 +1950,7 @@ version = "0.29.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "chrono",
  "clap",
  "console",
@@ -1963,7 +1964,9 @@ dependencies = [
  "rand",
  "sqllogictest",
  "sqllogictest-engines",
+ "tempfile",
  "tokio",
+ "tokio-postgres",
  "tokio-util",
  "tracing",
  "tracing-subscriber",

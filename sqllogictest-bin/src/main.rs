@@ -1,4 +1,5 @@
 mod engines;
+mod ingest;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -103,7 +104,7 @@ struct Opt {
     #[clap(short = 'w', long, default_value = "postgres", env = "SLT_PASSWORD")]
     pass: String,
     /// The database options.
-    #[clap(long)]
+    #[clap(long, allow_hyphen_values = true)]
     options: Option<String>,
 
     /// Overrides the test files with the actual output of the database.
@@ -142,11 +143,76 @@ struct Opt {
     /// Skip tests that matches the given regex.
     #[clap(long)]
     skip: Option<String>,
+
+    /// Run in PostgreSQL Corpus Ingestion mode: parse external corpora (DuckDB / DataFusion / RisingWave / SQLite)
+    /// read-only and execute against PostgreSQL to measure and diagnose SQL absorption without modifying upstream files.
+    #[clap(long, default_value = "false")]
+    ingest: bool,
+
+    /// Corpus dialect when `--ingest` is enabled (`auto`, `standard`, `sqlite`, `duckdb`).
+    #[clap(long, value_enum, default_value = "auto")]
+    dialect: ingest::Dialect,
+
+    /// Disable PostgreSQL compatibility shims (`range()`, typed CTAS expansion, vendor PRAGMA/SET no-ops, basic type aliases) during `--ingest`.
+    #[clap(long, default_value = "false")]
+    no_pg_shim: bool,
+
+    /// Per-statement execution timeout in milliseconds during `--ingest` (0 disables).
+    #[clap(long, default_value = "10000")]
+    statement_timeout_ms: u64,
+
+    /// Print per-file status line during `--ingest` or `--diff`.
+    #[clap(long, default_value = "false")]
+    ingest_verbose: bool,
+
+    /// Run in Differential Testing mode: execute unmodified external corpora against Baseline PostgreSQL
+    /// and Target (e.g. `pg_yaap` configured globally via `postgresql.conf`, startup options, or a second port)
+    /// with zero per-query `SET` statements.
+    #[clap(long, default_value = "false")]
+    diff: bool,
+
+    /// Connection startup `options` for Baseline PostgreSQL during `--diff` (overrides `--options` for Baseline;
+    /// e.g. `-c pg_yaap.enabled=off` when the server enables `pg_yaap` globally in `postgresql.conf`).
+    #[clap(long, allow_hyphen_values = true)]
+    baseline_options: Option<String>,
+
+    /// Connection startup `options` for Target during `--diff` (defaults to `--options`, or empty when
+    /// Target settings are configured globally in `postgresql.conf`).
+    #[clap(long, allow_hyphen_values = true)]
+    target_options: Option<String>,
+
+    /// Optional separate host for Target instance during `--diff` (defaults to `--host`).
+    #[clap(long)]
+    target_host: Option<String>,
+
+    /// Optional separate port for Target instance during `--diff` (defaults to `--port`).
+    #[clap(long)]
+    target_port: Option<u16>,
+
+    /// Relative floating-point tolerance during `--diff` (strict `NUMERIC` scale mismatches like `2.0` vs `2.00` are still caught unless `--ignore-decimal-trailing-zeros` is set).
+    #[clap(long, default_value = "1e-6")]
+    float_tol: f64,
+
+    /// During `--diff`, ignore trailing fractional zeros when comparing finite decimal strings (e.g. `30.0` vs `30.000`, `1` vs `1.00`, `-0.0` vs `0`).
+    #[clap(long, default_value = "false")]
+    ignore_decimal_trailing_zeros: bool,
+
+    /// Path to a newline-delimited file of path substrings or globs to exclude before execution (blank lines and `#` comments are ignored).
+    #[clap(long)]
+    exclude_file: Option<PathBuf>,
+
+    /// Run `EXPLAIN (COSTS OFF)` on Target before each diffed query to measure `YaapPlan` execution hit rate.
+    #[clap(long, default_value = "false")]
+    check_yaap_hit: bool,
+
+    /// Optional directory to dump minimal standalone `.slt` reproducers for any differential mismatch.
+    #[clap(long)]
+    dump_failures: Option<PathBuf>,
 }
 
 /// Connection configuration.
 #[derive(Clone)]
-struct DBConfig {
+pub(crate) struct DBConfig {
     /// The database server host and port. Will randomly choose one if multiple are given.
     addrs: Vec<(String, u16)>,
     /// The database name to connect.
@@ -253,6 +319,21 @@ pub async fn main() -> Result<()> {
         partition_id,
         shutdown_timeout_secs,
         skip,
+        ingest,
+        dialect,
+        no_pg_shim,
+        statement_timeout_ms,
+        ingest_verbose,
+        diff,
+        baseline_options,
+        target_options,
+        target_host,
+        target_port,
+        float_tol,
+        ignore_decimal_trailing_zeros,
+        exclude_file,
+        check_yaap_hit,
+        dump_failures,
     } = Opt::from_arg_matches(&matches)
         .map_err(|err| err.exit())
         .unwrap();
@@ -334,6 +415,46 @@ pub async fn main() -> Result<()> {
         all_files.extend(files);
     }
 
+    if let Some(exclude_path) = &exclude_file {
+        let raw = fs_err::read_to_string(exclude_path)
+            .with_context(|| format!("failed to read exclude file {}", exclude_path.display()))?;
+        let mut substr_rules = Vec::new();
+        let mut glob_rules = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.contains('*') || trimmed.contains('?') || trimmed.contains('[') {
+                let pat = glob::Pattern::new(trimmed).with_context(|| {
+                    format!("invalid glob pattern `{trimmed}` in {}", exclude_path.display())
+                })?;
+                glob_rules.push(pat);
+            } else {
+                substr_rules.push(trimmed.to_string());
+            }
+        }
+        let before = all_files.len();
+        all_files.retain(|path| {
+            let normalized = path.to_string_lossy().replace('\\', "/");
+            if substr_rules.iter().any(|s| normalized.contains(s)) {
+                return false;
+            }
+            if glob_rules.iter().any(|g| g.matches(&normalized)) {
+                return false;
+            }
+            true
+        });
+        let excluded = before - all_files.len();
+        if excluded > 0 {
+            eprintln!(
+                "Excluded {excluded} files via --exclude-file {} ({} remaining).",
+                exclude_path.display(),
+                all_files.len()
+            );
+        }
+    }
+
     let config = DBConfig {
         addrs,
         db,
@@ -341,16 +462,6 @@ pub async fn main() -> Result<()> {
         pass,
         options,
     };
-
-    if r#override || format {
-        return update_test_files(all_files, &engine, config, format).await;
-    }
-
-    let mut report = Report::new(junit.clone().unwrap_or_else(|| "sqllogictest".to_string()));
-    report.set_timestamp(Local::now());
-
-    let mut test_suite = TestSuite::new("sqllogictest");
-    test_suite.set_timestamp(Local::now());
 
     let cancel = CancellationToken::new();
     tokio::spawn({
@@ -365,6 +476,60 @@ pub async fn main() -> Result<()> {
             }
         }
     });
+
+    if diff {
+        let mut base_cfg = config.clone();
+        if let Some(b_opt) = baseline_options {
+            base_cfg.options = if b_opt.is_empty() { None } else { Some(b_opt) };
+        }
+
+        let mut target_cfg = config.clone();
+        if let Some(t_opt) = target_options {
+            target_cfg.options = if t_opt.is_empty() { None } else { Some(t_opt) };
+        }
+        if target_host.is_some() || target_port.is_some() {
+            let (def_h, def_p) = config.addrs[0].clone();
+            target_cfg.addrs = vec![(
+                target_host.unwrap_or(def_h),
+                target_port.unwrap_or(def_p),
+            )];
+        }
+
+        let diff_cfg = ingest::diff::DiffConfig {
+            dialect,
+            enable_shim: !no_pg_shim,
+            jobs: jobs.unwrap_or(8),
+            statement_timeout_ms,
+            float_tol,
+            ignore_decimal_trailing_zeros,
+            check_yaap_hit,
+            dump_failures_dir: dump_failures,
+            verbose: ingest_verbose,
+        };
+        return ingest::diff::run_corpus_diff(all_files, base_cfg, target_cfg, diff_cfg, cancel)
+            .await;
+    }
+
+    if ingest {
+        let ingest_cfg = ingest::runner::IngestConfig {
+            dialect,
+            enable_shim: !no_pg_shim,
+            jobs: jobs.unwrap_or(8),
+            statement_timeout_ms,
+            verbose: ingest_verbose,
+        };
+        return ingest::runner::run_corpus_ingest(all_files, config, ingest_cfg, cancel).await;
+    }
+
+    if r#override || format {
+        return update_test_files(all_files, &engine, config, format).await;
+    }
+
+    let mut report = Report::new(junit.clone().unwrap_or_else(|| "sqllogictest".to_string()));
+    report.set_timestamp(Local::now());
+
+    let mut test_suite = TestSuite::new("sqllogictest");
+    test_suite.set_timestamp(Local::now());
 
     let run_config = RunConfig {
         labels,

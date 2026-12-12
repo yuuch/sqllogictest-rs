@@ -19,7 +19,8 @@ chrono = { version = "0.4" }
 clap = { version = "4", features = ["derive", "env"] }
 console = { version = "0.15" }
 easy-ext = "1"
-futures = { version = "0.3", default-features = false }
+futures = { version = "0.3" }
+bytes = "1"
 glob = "0.3"
 fancy-regex = "0.16"
 itertools = "0.13"
@@ -40,3 +41,5 @@ tokio-util = { version = "0.7.12", features = ["rt"] }
 fs-err = "3.0.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing = "0.1"
+tempfile = "3"
+tokio-postgres = "0.7"
